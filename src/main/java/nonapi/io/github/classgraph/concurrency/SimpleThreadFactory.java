@@ -47,6 +47,15 @@ public class SimpleThreadFactory implements java.util.concurrent.ThreadFactory {
     private final boolean daemon;
 
     /**
+     * Shared fallback ThreadGroup used when no SecurityManager ThreadGroup is available. Allocated once per JVM
+     * to avoid leaking a new ThreadGroup instance on every {@link #newThread} call (issue #931).
+     */
+    private static final ThreadGroup SHARED_THREAD_GROUP = new ThreadGroup("ClassGraph-thread-group");
+
+    /** The ThreadGroup to assign to threads created by this factory. */
+    private final ThreadGroup threadGroup;
+
+    /**
      * Constructor.
      *
      * @param threadNamePrefix
@@ -57,6 +66,25 @@ public class SimpleThreadFactory implements java.util.concurrent.ThreadFactory {
     SimpleThreadFactory(final String threadNamePrefix, final boolean daemon) {
         this.threadNamePrefix = threadNamePrefix;
         this.daemon = daemon;
+        // Resolve the ThreadGroup once at factory-construction time rather than allocating a fresh
+        // ThreadGroup on every newThread() call. Repeated scans previously created O(threads * scans)
+        // ThreadGroup instances that resisted GC when held by JNI global roots (issue #931).
+        ThreadGroup group = SHARED_THREAD_GROUP;
+        try {
+            // Call System.getSecurityManager().getThreadGroup() via reflection (deprecated in JDK 17).
+            final Method getSecurityManager = System.class.getDeclaredMethod("getSecurityManager");
+            final Object securityManager = getSecurityManager.invoke(null);
+            if (securityManager != null) {
+                final Method getThreadGroup = securityManager.getClass().getDeclaredMethod("getThreadGroup");
+                final ThreadGroup smGroup = (ThreadGroup) getThreadGroup.invoke(securityManager);
+                if (smGroup != null) {
+                    group = smGroup;
+                }
+            }
+        } catch (final Throwable t) {
+            // Fall through: SecurityManager absent (JDK 17+) or inaccessible; use SHARED_THREAD_GROUP.
+        }
+        this.threadGroup = group;
     }
 
     /**
@@ -68,22 +96,7 @@ public class SimpleThreadFactory implements java.util.concurrent.ThreadFactory {
      */
     @Override
     public Thread newThread(final Runnable runnable) {
-        // Call System.getSecurityManager().getThreadGroup() via reflection, since it is deprecated in JDK 17
-        ThreadGroup securityManagerThreadGroup = null;
-        try {
-            final Method getSecurityManager = System.class.getDeclaredMethod("getSecurityManager");
-            final Object securityManager = getSecurityManager.invoke(null);
-            if (securityManager != null) {
-                final Method getThreadGroup = securityManager.getClass().getDeclaredMethod("getThreadGroup");
-                securityManagerThreadGroup = (ThreadGroup) getThreadGroup.invoke(securityManager);
-            }
-        } catch (final Throwable t) {
-            // Fall through
-        }
-        final Thread thread = new Thread(
-                securityManagerThreadGroup != null ? securityManagerThreadGroup
-                        : new ThreadGroup("ClassGraph-thread-group"),
-                runnable, threadNamePrefix + threadIdx.getAndIncrement());
+        final Thread thread = new Thread(threadGroup, runnable, threadNamePrefix + threadIdx.getAndIncrement());
         thread.setDaemon(daemon);
         return thread;
     }
